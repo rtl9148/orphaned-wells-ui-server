@@ -236,12 +236,12 @@ def _process_document_content_custom(
     return util.normalize_record_attribute_tree(attributes_list)
 
 
-def deploy_processor(rg_id, data_manager, user_info=None):
-    config = data_manager.getRecordGroupProcessingConfig(rg_id, user_info)
-    processor_id, model_id = config["processor_id"], config["model_id"]
+def deploy_processor_by_id(processor_id, model_id):
     if DOCUMENT_AI_BACKEND != "google":
         _log.info("custom document ai backend selected; skipping deploy")
         return "DEPLOYED"
+    if not processor_id or not model_id:
+        raise ValueError("processor_id and model_id are required to deploy a processor")
     from ogrre.internal.google_processor_manager import deploy_processor_version
 
     docai_client = _get_docai_client()
@@ -254,12 +254,14 @@ def deploy_processor(rg_id, data_manager, user_info=None):
     return deployment
 
 
-def undeploy_processor(rg_id, data_manager, user_info=None):
-    config = data_manager.getRecordGroupProcessingConfig(rg_id, user_info)
-    processor_id, model_id = config["processor_id"], config["model_id"]
+def undeploy_processor_by_id(processor_id, model_id):
     if DOCUMENT_AI_BACKEND != "google":
         _log.info("custom document ai backend selected; skipping undeploy")
         return True
+    if not processor_id or not model_id:
+        raise ValueError(
+            "processor_id and model_id are required to undeploy a processor"
+        )
     from ogrre.internal.google_processor_manager import undeploy_processor_version
 
     docai_client = _get_docai_client()
@@ -270,12 +272,15 @@ def undeploy_processor(rg_id, data_manager, user_info=None):
     return True
 
 
-def check_if_processor_is_deployed(rg_id, data_manager, user_info=None):
-    config = data_manager.getRecordGroupProcessingConfig(rg_id, user_info)
-    processor_id, model_id = config["processor_id"], config["model_id"]
+def check_processor_status_by_id(processor_id, model_id):
     if DOCUMENT_AI_BACKEND != "google":
         _log.info("custom document ai backend selected; returning deployed")
         return 1
+    if not processor_id or not model_id:
+        _log.error(
+            f"unable to check status: missing processor_id ({processor_id}) or model_id ({model_id})"
+        )
+        return 10
     _log.info(f"checking deployment status of {processor_id} : {model_id}")
 
     client = _get_docai_client()
@@ -291,3 +296,21 @@ def check_if_processor_is_deployed(rg_id, data_manager, user_info=None):
             return processor_version.state
     _log.error(f"unable to find model id: {model_id}")
     return 10
+
+
+def deploy_processor(rg_id, data_manager, user_info=None):
+    config = data_manager.getRecordGroupProcessingConfig(rg_id, user_info)
+    processor_id, model_id = config["processor_id"], config["model_id"]
+    return deploy_processor_by_id(processor_id, model_id)
+
+
+def undeploy_processor(rg_id, data_manager, user_info=None):
+    config = data_manager.getRecordGroupProcessingConfig(rg_id, user_info)
+    processor_id, model_id = config["processor_id"], config["model_id"]
+    return undeploy_processor_by_id(processor_id, model_id)
+
+
+def check_if_processor_is_deployed(rg_id, data_manager, user_info=None):
+    config = data_manager.getRecordGroupProcessingConfig(rg_id, user_info)
+    processor_id, model_id = config["processor_id"], config["model_id"]
+    return check_processor_status_by_id(processor_id, model_id)

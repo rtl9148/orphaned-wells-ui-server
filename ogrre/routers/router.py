@@ -1,3 +1,4 @@
+import io
 import os
 import logging
 import aiofiles
@@ -5,6 +6,7 @@ import requests
 import secrets
 import time
 import json
+import zipfile
 from fastapi import (
     Request,
     APIRouter,
@@ -1407,6 +1409,216 @@ async def upload_document(
             raise HTTPException(400, detail=f"Unable to process image file: {e}")
 
 
+MAX_SPLITTER_UPLOAD_FILE_BYTES = 50 * 1024 * 1024
+MAX_SPLITTER_ZIP_TOTAL_UNCOMPRESSED_BYTES = 250 * 1024 * 1024
+MAX_SPLITTER_ZIP_PDF_COUNT = 500
+
+
+def _dedupe_splitter_filename(filename: str, seen_names: set) -> str:
+    candidate = filename
+    stem, ext = os.path.splitext(filename)
+    counter = 1
+    while candidate.lower() in seen_names:
+        candidate = f"{stem}_{counter}{ext}"
+        counter += 1
+    seen_names.add(candidate.lower())
+    return candidate
+
+
+def _extract_pdfs_from_splitter_zip(
+    zip_bytes: bytes,
+    zip_name: str,
+    seen_names: set,
+    total_uncompressed_bytes: int,
+    current_pdf_count: int,
+):
+    extracted_names = []
+    extracted_bytes = []
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    except zipfile.BadZipFile:
+        raise HTTPException(
+            400, detail=f"Uploaded ZIP file '{zip_name}' is invalid or corrupted."
+        )
+
+    with zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            normalized_path = info.filename.replace("\\", "/")
+            path_parts = [part for part in normalized_path.split("/") if part]
+            if not path_parts:
+                continue
+            if any(part == "__MACOSX" for part in path_parts):
+                continue
+            basename = path_parts[-1].strip()
+            if not basename or basename.startswith(".") or basename.startswith("._"):
+                continue
+            _, member_ext = os.path.splitext(basename)
+            if member_ext.lower() != ".pdf":
+                continue
+
+            if current_pdf_count + len(extracted_names) >= MAX_SPLITTER_ZIP_PDF_COUNT:
+                raise HTTPException(
+                    400,
+                    detail=(
+                        f"ZIP upload exceeds maximum of {MAX_SPLITTER_ZIP_PDF_COUNT} "
+                        "PDF files per request."
+                    ),
+                )
+            if info.file_size > MAX_SPLITTER_UPLOAD_FILE_BYTES:
+                raise HTTPException(
+                    400,
+                    detail=(
+                        f"PDF '{basename}' inside '{zip_name}' exceeds the 50 MB "
+                        "per-file limit."
+                    ),
+                )
+            if (
+                total_uncompressed_bytes + info.file_size
+                > MAX_SPLITTER_ZIP_TOTAL_UNCOMPRESSED_BYTES
+            ):
+                raise HTTPException(
+                    400,
+                    detail=(
+                        f"Extracted PDF contents from '{zip_name}' exceed the "
+                        "250 MB total uncompressed limit."
+                    ),
+                )
+
+            pdf_bytes = zf.read(info)
+            if not pdf_bytes:
+                continue
+            if len(pdf_bytes) > MAX_SPLITTER_UPLOAD_FILE_BYTES:
+                raise HTTPException(
+                    400,
+                    detail=(
+                        f"PDF '{basename}' inside '{zip_name}' exceeds the 50 MB "
+                        "per-file limit."
+                    ),
+                )
+            total_uncompressed_bytes += len(pdf_bytes)
+            if total_uncompressed_bytes > MAX_SPLITTER_ZIP_TOTAL_UNCOMPRESSED_BYTES:
+                raise HTTPException(
+                    400,
+                    detail=(
+                        f"Extracted PDF contents from '{zip_name}' exceed the "
+                        "250 MB total uncompressed limit."
+                    ),
+                )
+
+            unique_name = _dedupe_splitter_filename(basename, seen_names)
+            extracted_names.append(unique_name)
+            extracted_bytes.append(pdf_bytes)
+
+    return extracted_names, extracted_bytes, total_uncompressed_bytes
+
+
+def _resolve_splitter_processor_ids(processor_id: str, user_info: dict):
+    collaborator = data_manager.getCollaboratorForUser(user_info)
+    if collaborator != "rrc":
+        raise HTTPException(
+            403,
+            detail="Splitter processors are only available when the collaborator is RRC.",
+        )
+    splitter_processor = data_manager.getSplitterById(processor_id, user_info)
+    if splitter_processor is None:
+        raise HTTPException(
+            404, detail=f"Splitter processor '{processor_id}' not found."
+        )
+    resolved_processor_id = str(
+        splitter_processor.get("Processor ID")
+        or splitter_processor.get("processorId")
+        or ""
+    ).strip()
+    resolved_model_id = str(
+        splitter_processor.get("Model ID")
+        or splitter_processor.get("modelId")
+        or ""
+    ).strip()
+    if not resolved_processor_id or not resolved_model_id:
+        raise HTTPException(
+            400,
+            detail=(
+                f"Splitter processor '{processor_id}' is missing a Processor ID or "
+                "Model ID."
+            ),
+        )
+    return resolved_processor_id, resolved_model_id
+
+
+@router.get("/check_splitter_processor_status/{processor_id}")
+def check_splitter_processor_status(
+    processor_id: str, user_info: dict = Depends(authenticate)
+):
+    """Check deployment status of a splitter processor version."""
+    resolved_processor_id, resolved_model_id = _resolve_splitter_processor_ids(
+        processor_id, user_info
+    )
+    try:
+        return document_ai_api.check_processor_status_by_id(
+            resolved_processor_id, resolved_model_id
+        )
+    except Exception as e:
+        _log.error(f"unable to check splitter processor status: {e}")
+        return 10
+
+
+@router.post("/deploy_splitter_processor/{processor_id}")
+def deploy_splitter_processor(
+    processor_id: str,
+    background_tasks: BackgroundTasks,
+    user_info: dict = Depends(authenticate),
+):
+    """Deploy a splitter processor version in the background."""
+    user_email = (user_info.get("email") or "").lower()
+    if REQUIRE_AUTH and not data_manager.hasPermission(user_email, "upload_document"):
+        raise HTTPException(
+            403,
+            detail="You are not authorized to deploy processors. Please contact a team lead or project manager.",
+        )
+    resolved_processor_id, resolved_model_id = _resolve_splitter_processor_ids(
+        processor_id, user_info
+    )
+    try:
+        if document_ai_api.DOCUMENT_AI_BACKEND != "google":
+            return 1
+        background_tasks.add_task(
+            document_ai_api.deploy_processor_by_id,
+            processor_id=resolved_processor_id,
+            model_id=resolved_model_id,
+        )
+        return 2
+    except Exception as e:
+        _log.error(f"unable to deploy splitter processor: {e}")
+        return 3
+
+
+@router.post("/undeploy_splitter_processor/{processor_id}")
+def undeploy_splitter_processor(
+    processor_id: str,
+    user_info: dict = Depends(authenticate),
+):
+    """Undeploy a splitter processor version."""
+    user_email = (user_info.get("email") or "").lower()
+    if REQUIRE_AUTH and not data_manager.hasPermission(user_email, "upload_document"):
+        raise HTTPException(
+            403,
+            detail="You are not authorized to deploy processors. Please contact a team lead or project manager.",
+        )
+    resolved_processor_id, resolved_model_id = _resolve_splitter_processor_ids(
+        processor_id, user_info
+    )
+    try:
+        undeployed = document_ai_api.undeploy_processor_by_id(
+            resolved_processor_id, resolved_model_id
+        )
+        return 3 if undeployed else 10
+    except Exception as e:
+        _log.error(f"unable to undeploy splitter processor: {e}")
+        return 10
+
+
 @router.post("/upload_splitter_documents")
 async def upload_splitter_documents(
     background_tasks: BackgroundTasks,
@@ -1417,8 +1629,9 @@ async def upload_splitter_documents(
     group_name: Optional[str] = Form(None),
     user_info: dict = Depends(authenticate),
 ):
-    """Upload PDF document(s) into GCS at <SPLITTER_BUCKET_NAME>/Original Documents/<SPLITTER_GROUP_NAME>
-    and run GoogleDocumentProcessor strictly on the uploaded file(s).
+    """Upload PDF document(s) or ZIP archive(s) containing PDFs into GCS at
+    <SPLITTER_BUCKET_NAME>/Original Documents/<SPLITTER_GROUP_NAME> and run
+    GoogleDocumentProcessor strictly on the uploaded file(s).
     """
     user_email = (user_info.get("email") or "").lower()
     if REQUIRE_AUTH and not data_manager.hasPermission(user_email, "upload_document"):
@@ -1450,28 +1663,57 @@ async def upload_splitter_documents(
         )
 
     if not files:
-        raise HTTPException(400, detail="At least one PDF file is required.")
+        raise HTTPException(
+            400, detail="At least one PDF or ZIP file is required."
+        )
 
     file_names = []
     file_bytes_list = []
+    seen_names = set()
+    total_zip_uncompressed_bytes = 0
     for upload_file in files:
         raw_name = os.path.basename((upload_file.filename or "").strip())
         if not raw_name:
             continue
         _, ext = os.path.splitext(raw_name)
-        if ext.lower() != ".pdf":
+        ext_lower = ext.lower()
+        if ext_lower not in {".pdf", ".zip"}:
             raise HTTPException(
                 400,
-                detail=f"Only PDF files are supported for splitter processing (got '{raw_name}').",
+                detail=(
+                    "Only PDF and ZIP files are supported for splitter processing "
+                    f"(got '{raw_name}')."
+                ),
             )
         content = await upload_file.read()
         if not content:
             raise HTTPException(400, detail=f"Uploaded file '{raw_name}' is empty.")
-        file_names.append(raw_name)
-        file_bytes_list.append(content)
+        if len(content) > MAX_SPLITTER_UPLOAD_FILE_BYTES:
+            raise HTTPException(
+                400,
+                detail=f"Uploaded file '{raw_name}' exceeds the 50 MB size limit.",
+            )
+        if ext_lower == ".zip":
+            zip_pdf_names, zip_pdf_bytes, total_zip_uncompressed_bytes = (
+                _extract_pdfs_from_splitter_zip(
+                    zip_bytes=content,
+                    zip_name=raw_name,
+                    seen_names=seen_names,
+                    total_uncompressed_bytes=total_zip_uncompressed_bytes,
+                    current_pdf_count=len(file_names),
+                )
+            )
+            file_names.extend(zip_pdf_names)
+            file_bytes_list.extend(zip_pdf_bytes)
+        else:
+            unique_name = _dedupe_splitter_filename(raw_name, seen_names)
+            file_names.append(unique_name)
+            file_bytes_list.append(content)
 
     if not file_names:
-        raise HTTPException(400, detail="At least one valid PDF file is required.")
+        raise HTTPException(
+            400, detail="No valid PDF files were found in the uploaded file(s)."
+        )
 
     try:
         resolved_bucket = batch_document_processing.resolve_splitter_bucket(bucket_name)

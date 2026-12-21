@@ -1351,8 +1351,12 @@ def run_splitter_document_processor(
                 configure_root_logger=False,
             )
 
+            deactivate_processor = (
+                os.getenv("SPLITTER_DEACTIVATE_PROCESSOR", "false").strip().lower()
+                in {"1", "true", "yes"}
+            )
             doc_processor.batch_process_documents_with_auto_batching(
-                deactivate_processor=True,
+                deactivate_processor=deactivate_processor,
                 require_explicit_files=True,
             )
             doc_processor.split_documents(require_explicit_files=True)
