@@ -30,6 +30,7 @@ def run_processing_job(job_id, attempt=0, data_manager=None, job_type="batch_doc
         return batch_document_processing.run_splitter_document_processor(
             uploaded_filenames=job.get("uploaded_files") or [],
             splitter_processor=splitter_processor,
+            gcs_path=job.get("gcs_path"),
             bucket_name=job.get("bucket_name"),
             group_name=job.get("group_name"),
             job_id=job_id,

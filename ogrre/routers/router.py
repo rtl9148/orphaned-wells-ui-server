@@ -46,6 +46,7 @@ from ogrre.internal.processing_job_runner import (
     dispatch_batch_processing_job,
     dispatch_splitter_job,
     reconcile_processing_job,
+    reconcile_splitter_job,
     processing_worker_has_stopped,
 )
 from ogrre.internal.export_job_runner import (
@@ -1623,14 +1624,13 @@ def undeploy_splitter_processor(
 async def upload_splitter_documents(
     background_tasks: BackgroundTasks,
     files: list[UploadFile] = File(...),
+    gcs_path: str = Form(...),
     processor_id: Optional[str] = Form(None),
     processor_name: Optional[str] = Form(None),
-    bucket_name: Optional[str] = Form(None),
-    group_name: Optional[str] = Form(None),
     user_info: dict = Depends(authenticate),
 ):
-    """Upload PDF document(s) or ZIP archive(s) containing PDFs into GCS at
-    <SPLITTER_BUCKET_NAME>/Original Documents/<SPLITTER_GROUP_NAME> and run
+    """Upload PDF document(s) or ZIP archive(s) containing PDFs into the validated
+    GCS path (gs://<bucket>/Original Documents[/<group>]) and run
     GoogleDocumentProcessor strictly on the uploaded file(s).
     """
     user_email = (user_info.get("email") or "").lower()
@@ -1716,14 +1716,15 @@ async def upload_splitter_documents(
         )
 
     try:
-        resolved_bucket = batch_document_processing.resolve_splitter_bucket(bucket_name)
-        resolved_group = batch_document_processing.resolve_splitter_group(group_name)
+        (
+            resolved_bucket,
+            resolved_group,
+            target_folder,
+            normalized_gcs_path,
+        ) = batch_document_processing.parse_splitter_gcs_path(gcs_path)
     except ValueError as e:
         raise HTTPException(400, detail=str(e))
 
-    target_folder = (
-        f"Original Documents/{resolved_group}" if resolved_group else "Original Documents"
-    )
     from ogrre.internal.document_ai_client import _resolve_document_ai_service_account_path
 
     splitter_service_file = _resolve_document_ai_service_account_path()
@@ -1759,8 +1760,7 @@ async def upload_splitter_documents(
         processor_id=resolved_processor_id,
         processor_version_id=resolved_processor_version_id,
         processor_labels=resolved_processor_labels,
-        bucket_name=resolved_bucket,
-        group_name=resolved_group,
+        gcs_path=normalized_gcs_path,
         uploaded_files=file_names,
     )
 
@@ -1780,6 +1780,7 @@ async def upload_splitter_documents(
     return {
         "job_id": job_id,
         "status": (job or {}).get("status", "queued"),
+        "gcs_path": normalized_gcs_path,
         "bucket_name": resolved_bucket,
         "folder": target_folder,
         "processor_name": resolved_processor_name,
@@ -1810,12 +1811,13 @@ def _require_splitter_job(job_id: str, user_info: dict):
 
 
 @router.get("/splitter_jobs/{job_id}")
-def get_splitter_job(
+async def get_splitter_job(
     job_id: str,
     user_info: dict = Depends(authenticate),
 ):
     """Fetch status and split summary metadata for a splitter job."""
-    return _require_splitter_job(job_id, user_info)
+    _require_splitter_job(job_id, user_info)
+    return await run_in_threadpool(reconcile_splitter_job, job_id, data_manager)
 
 
 @router.get("/splitter_jobs/{job_id}/download")
@@ -1825,8 +1827,11 @@ def get_splitter_job_download(
     user_info: dict = Depends(authenticate),
 ):
     """Return a signed download URL for a completed splitter job's ZIP archive."""
+    data_manager.expireExportJobs()
     job = _require_splitter_job(job_id, user_info)
     status = job.get("status")
+    if status == "expired":
+        raise HTTPException(410, detail="Splitter ZIP archive has expired.")
     if status != "completed":
         raise HTTPException(
             409,

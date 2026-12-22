@@ -591,12 +591,20 @@ class DataManager:
         user_info,
         processor_name,
         processor_id,
-        bucket_name,
-        group_name,
+        gcs_path,
         uploaded_files,
         processor_version_id=None,
         processor_labels=None,
     ):
+        from ogrre.internal.batch_document_processing import parse_splitter_gcs_path
+
+        (
+            resolved_bucket,
+            resolved_group,
+            _,
+            normalized_gcs_path,
+        ) = parse_splitter_gcs_path(gcs_path)
+
         now = time.time()
         user_email = (
             user_info.get("email") if isinstance(user_info, dict) else str(user_info or "")
@@ -617,8 +625,9 @@ class DataManager:
             "processor_id": processor_id,
             "processor_version_id": processor_version_id,
             "processor_labels": list(processor_labels or []),
-            "bucket_name": bucket_name,
-            "group_name": group_name,
+            "gcs_path": normalized_gcs_path,
+            "bucket_name": resolved_bucket,
+            "group_name": resolved_group,
             "uploaded_files": list(uploaded_files or []),
             "worker": {
                 "mode": None,
@@ -647,6 +656,35 @@ class DataManager:
             {"$set": payload},
         )
         return self.getSplitterJob(job_id)
+
+    def failSplitterJobIfActive(self, job_id, error):
+        """Atomically transition a non-terminal splitter job to failed."""
+        if not job_id:
+            return None
+        now = time.time()
+        self.db.splitter_jobs.update_one(
+            {
+                "_id": str(job_id),
+                "status": {"$in": ["queued", "dispatched", "processing"]},
+            },
+            {
+                "$set": {
+                    "status": "failed",
+                    "error": str(error),
+                    "completed_at": now,
+                    "updated_at": now,
+                }
+            },
+        )
+        return self.getSplitterJob(job_id)
+
+    def getActiveSplitterJobs(self):
+        return [
+            self._serializeSplitterJob(doc)
+            for doc in self.db.splitter_jobs.find(
+                {"status": {"$in": ["queued", "dispatched", "processing"]}}
+            )
+        ]
 
     def getSplitterJob(self, job_id):
         if not job_id:
@@ -5447,7 +5485,33 @@ class DataManager:
                     }
                 },
             )
-        return len(expired_jobs)
+        expired_splitter_jobs = list(
+            self.db.splitter_jobs.find(
+                {
+                    "status": "completed",
+                    "expires_at": {"$ne": None, "$lte": now},
+                }
+            )
+        )
+        for job in expired_splitter_jobs:
+            storage_key = job.get("zip_storage_key")
+            if storage_key:
+                try:
+                    storage_api.delete_export_artifact(storage_key)
+                except Exception:
+                    _log.exception(
+                        f"Failed to delete expired splitter artifact {storage_key}"
+                    )
+            self.db.splitter_jobs.update_one(
+                {"_id": job["_id"], "status": "completed"},
+                {
+                    "$set": {
+                        "status": "expired",
+                        "updated_at": now,
+                    }
+                },
+            )
+        return len(expired_jobs) + len(expired_splitter_jobs)
 
     def canUserAccessExportJob(self, job, user_info):
         if job is None:

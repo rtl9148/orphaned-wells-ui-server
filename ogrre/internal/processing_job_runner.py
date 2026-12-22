@@ -443,6 +443,61 @@ def reconcile_processing_job(job_id, data_manager):
     return data_manager.getProcessingJob(job_id)
 
 
+def reconcile_splitter_job(job_id, data_manager):
+    """Reflect an unexpected Kubernetes Job failure or expiration in durable splitter job status."""
+    try:
+        data_manager.expireExportJobs()
+    except Exception:
+        _log.exception("unable to expire jobs while reconciling splitter job %s", job_id)
+    job = data_manager.getSplitterJob(job_id)
+    if (
+        job is None
+        or job.get("status") not in ("queued", "dispatched", "processing")
+        or job.get("worker", {}).get("mode") != "kubernetes"
+    ):
+        return job
+
+    namespace = os.getenv("PROCESSING_JOB_NAMESPACE")
+    job_name = job.get("worker", {}).get("kubernetes_job_name")
+    if not namespace or not job_name:
+        return job
+    try:
+        from kubernetes import client, config
+        from kubernetes.client.exceptions import ApiException
+
+        config.load_incluster_config()
+        kubernetes_job = client.BatchV1Api().read_namespaced_job(
+            name=job_name,
+            namespace=namespace,
+            _request_timeout=30,
+        )
+        for condition in kubernetes_job.status.conditions or []:
+            if condition.type == "Failed" and condition.status == "True":
+                reason = (
+                    condition.message
+                    or condition.reason
+                    or "Kubernetes splitter worker failed"
+                )
+                return data_manager.failSplitterJobIfActive(job_id, reason)
+            if condition.type == "Complete" and condition.status == "True":
+                return data_manager.failSplitterJobIfActive(
+                    job_id,
+                    "Kubernetes splitter worker exited without recording a final job status",
+                )
+    except ApiException as error:
+        if error.status == 404:
+            # A dispatcher can stop between persisting intent and creating the Job.
+            if job["status"] == "dispatched":
+                return dispatch_splitter_job(job_id, data_manager)
+            return data_manager.failSplitterJobIfActive(
+                job_id, "Kubernetes splitter worker Job was not found"
+            )
+        _log.warning("unable to reconcile splitter Job %s: %s", job_id, error)
+    except Exception as error:
+        _log.warning("unable to reconcile splitter Job %s: %s", job_id, error)
+    return data_manager.getSplitterJob(job_id)
+
+
 def maintain_processing_jobs(data_manager):
     """Recover dispatches and release failed workers even when no browser is open."""
     if _processing_job_mode() == "background":
@@ -458,6 +513,14 @@ def maintain_processing_jobs(data_manager):
                 reconcile_processing_job(job["job_id"], data_manager)
         except Exception:
             _log.exception("unable to maintain processing job %s", job["job_id"])
+    for job in data_manager.getActiveSplitterJobs():
+        try:
+            if job["status"] == "queued":
+                dispatch_splitter_job(job["job_id"], data_manager)
+            else:
+                reconcile_splitter_job(job["job_id"], data_manager)
+        except Exception:
+            _log.exception("unable to maintain splitter job %s", job["job_id"])
     # Repair a crash after the terminal state write but before releasing capacity.
     capacity = (
         data_manager.db.processing_capacity.find_one({"_id": "batch_document"}) or {}

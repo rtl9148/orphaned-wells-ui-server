@@ -4,6 +4,7 @@ from collections import Counter
 import logging
 import mimetypes
 import os
+import re
 import time
 from bson import ObjectId
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1075,27 +1076,64 @@ def _parse_api_number(filename):
         return None
 
 
-def resolve_splitter_bucket(bucket_name=None):
-    """Resolve splitter GCS bucket: explicit bucket_name -> SPLITTER_BUCKET_NAME -> COLLABORATOR."""
-    resolved = (
-        (bucket_name or "").strip()
-        or os.getenv("SPLITTER_BUCKET_NAME", "").strip()
-        or os.getenv("COLLABORATOR", "").strip()
+_SPLITTER_BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$")
+_SPLITTER_ORIGINAL_DOCS_DIR = "Original Documents"
+
+
+def parse_splitter_gcs_path(gcs_path):
+    """Validate and parse an arbitrary GCS path into the components required by ogrre-split.
+
+    ogrre-split hardcodes the 'Original Documents' folder directly under the bucket
+    (with an optional group subfolder), so valid paths must match:
+        gs://<bucket>/Original Documents
+        gs://<bucket>/Original Documents/<group_name>
+
+    Returns:
+        (bucket_name, group_name, target_folder, normalized_gcs_path)
+    """
+    expected_msg = (
+        "GCS path must follow the ogrre-split format "
+        "'gs://<bucket>/Original Documents' or "
+        "'gs://<bucket>/Original Documents/<group>' "
+        "(for example, 'gs://texas_rrc/Original Documents/T-1')."
     )
-    if not resolved:
+    if not isinstance(gcs_path, str) or not gcs_path.strip():
+        raise ValueError(f"gcs_path is required. {expected_msg}")
+
+    raw = gcs_path.strip()
+    if not raw.startswith("gs://"):
+        raise ValueError(f"Invalid GCS path '{raw}'. {expected_msg}")
+
+    without_scheme = raw[len("gs://") :].rstrip("/")
+    parts = without_scheme.split("/")
+    if len(parts) < 2:
+        raise ValueError(f"Invalid GCS path '{raw}'. {expected_msg}")
+
+    bucket_name = parts[0].strip()
+    if not _SPLITTER_BUCKET_RE.match(bucket_name):
         raise ValueError(
-            "Splitter bucket name could not be resolved; set SPLITTER_BUCKET_NAME or COLLABORATOR."
+            f"Invalid GCS bucket name '{bucket_name}' in '{raw}'. {expected_msg}"
         )
-    return resolved
 
+    folder_parts = parts[1:]
+    if any(not seg or seg in {".", ".."} for seg in folder_parts):
+        raise ValueError(f"Invalid path segments in '{raw}'. {expected_msg}")
 
-def resolve_splitter_group(group_name=None):
-    """Resolve splitter group subfolder: explicit group_name -> SPLITTER_GROUP_NAME -> None."""
-    if group_name is not None:
-        cleaned = group_name.strip("/")
-        return cleaned or None
-    env_group = os.getenv("SPLITTER_GROUP_NAME", "").strip().strip("/")
-    return env_group or None
+    if folder_parts[0] != _SPLITTER_ORIGINAL_DOCS_DIR:
+        raise ValueError(
+            f"GCS path '{raw}' must place documents under '/{_SPLITTER_ORIGINAL_DOCS_DIR}' "
+            f"as required by ogrre-split. {expected_msg}"
+        )
+
+    group_parts = folder_parts[1:]
+    group_name = "/".join(group_parts) if group_parts else None
+    target_folder = (
+        f"{_SPLITTER_ORIGINAL_DOCS_DIR}/{group_name}"
+        if group_name
+        else _SPLITTER_ORIGINAL_DOCS_DIR
+    )
+    normalized_gcs_path = f"gs://{bucket_name}/{target_folder}"
+    return bucket_name, group_name, target_folder, normalized_gcs_path
 
 
 def _build_splitter_output_zip(
@@ -1214,6 +1252,7 @@ def _build_splitter_output_zip(
 def run_splitter_document_processor(
     uploaded_filenames,
     splitter_processor,
+    gcs_path=None,
     bucket_name=None,
     group_name=None,
     job_id=None,
@@ -1269,8 +1308,20 @@ def run_splitter_document_processor(
         if credential_path and not os.path.isfile(credential_path):
             credential_path = ""
 
-        resolved_bucket = resolve_splitter_bucket(bucket_name)
-        resolved_group = resolve_splitter_group(group_name)
+        effective_gcs_path = gcs_path
+        if not effective_gcs_path and bucket_name:
+            cleaned_group = (group_name or "").strip().strip("/")
+            effective_gcs_path = (
+                f"gs://{bucket_name.strip()}/{_SPLITTER_ORIGINAL_DOCS_DIR}/{cleaned_group}"
+                if cleaned_group
+                else f"gs://{bucket_name.strip()}/{_SPLITTER_ORIGINAL_DOCS_DIR}"
+            )
+        (
+            resolved_bucket,
+            resolved_group,
+            _,
+            normalized_gcs_path,
+        ) = parse_splitter_gcs_path(effective_gcs_path)
 
         file_extension = os.getenv("SPLITTER_FILE_EXTENSION", ".pdf").strip() or ".pdf"
         max_batch_size = int(os.getenv("SPLITTER_MAX_BATCH_SIZE", "5000"))
@@ -1410,6 +1461,7 @@ def run_splitter_document_processor(
             "processor_name": processor_name,
             "processor_id": processor_id,
             "processor_version_id": processor_version_id,
+            "gcs_path": normalized_gcs_path,
             "bucket_name": resolved_bucket,
             "group_name": resolved_group,
             "files_processed": valid_files,
